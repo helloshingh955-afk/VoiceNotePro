@@ -646,10 +646,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }
                     val insertBtn = TextView(this).apply {
                         text = "+"; textSize = 14f; setTextColor(Color.parseColor("#7CE0C3"))
-                        setPadding(dp(4), dp(2), dp(2), dp(2))
+                        setPadding(dp(4), dp(2), dp(3), dp(2))
                         setOnClickListener { toggleInlineInsert(note, block.id) }
                     }
-                    wrap.addView(et); wrap.addView(ttsLineBtn); wrap.addView(insertBtn)
+                    val rm = TextView(this).apply {
+                        text = "x"; textSize = 12f; setTextColor(Color.parseColor("#E06C75"))
+                        setPadding(dp(3), dp(4), dp(2), dp(2))
+                        setOnClickListener { note.blocks.remove(block); rebuildEditorBlocks(note); saveNotes() }
+                    }
+                    wrap.addView(et); wrap.addView(ttsLineBtn); wrap.addView(insertBtn); wrap.addView(rm)
                     box.addView(wrap)
 
                     if (focusBlockId == block.id) {
