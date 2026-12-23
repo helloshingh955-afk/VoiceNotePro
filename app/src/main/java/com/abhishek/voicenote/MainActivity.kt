@@ -395,6 +395,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             stopRecordingIfActive(); stopAudioPlayback(); tts?.stop()
             note.title = titleEt.text.toString().trim().ifBlank { "Untitled Note" }
             note.folder = folderEt.text.toString().trim().ifBlank { "rough" }
+            note.blocks.removeAll { it.type == "text" && cleanTextForTts(Html.fromHtml(it.text, Html.FROM_HTML_MODE_COMPACT)).isEmpty() && !it.text.contains("┅") }
             note.content = getFullNotePlainText(note)
             note.timeLabel = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
             if (isNew && !notes.contains(note)) notes.add(0, note)
@@ -620,7 +621,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         setPadding(dp(2), dp(1), dp(2), dp(1))
                     }
                     val et = EditText(this).apply {
-                        hint = "Likho..."
+                        hint = ""
                         val rich: Spanned = if (block.text.contains("<")) Html.fromHtml(block.text, Html.FROM_HTML_MODE_COMPACT)
                         else SpannableString(applyHighlight(block.text, editorHighlightQuery))
                         setText(rich)
@@ -737,8 +738,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val block = NoteBlock(type = "image", filePath = outFile.absolutePath)
             val pos = insertAt.coerceIn(0, note.blocks.size)
             note.blocks.add(pos, block)
-            val tb = ensureTextBlockAfter(note, pos)
-            focusBlockId = tb.id; focusAtEnd = true
             rebuildEditorBlocks(note); saveNotes()
             showImageZoomDialog(outFile, block, note)
         } catch (e: Exception) { Toast.makeText(this, "Image error", Toast.LENGTH_SHORT).show() }
@@ -781,8 +780,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (file.exists() && file.length() > 500) {
             val pos = insertAt.coerceIn(0, note.blocks.size)
             note.blocks.add(pos, NoteBlock(type = "audio", filePath = file.absolutePath, durationSec = durSec))
-            val tb = ensureTextBlockAfter(note, pos)
-            focusBlockId = tb.id; focusAtEnd = true
             pendingInsertIndex = -1
             saveNotes(); rebuildEditorBlocks(note)
         } else statusTv.text = "Too short"
