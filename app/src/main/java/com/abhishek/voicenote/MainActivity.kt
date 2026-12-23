@@ -2,11 +2,16 @@ package com.abhishek.voicenote
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.*
+import android.media.MediaPlayer
+import android.media.MediaRecorder
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.text.Editable
@@ -19,6 +24,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -29,7 +35,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.*
-import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var contentContainer: FrameLayout
@@ -43,23 +48,47 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var activeFolder: String? = null
     private var searchQuery = ""
     private var editingNote: NoteItem? = null
+    private var editorBlocksContainer: LinearLayout? = null
+    private var editorStatusTv: TextView? = null
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var useHindiTts = true
+    private var ttsSpeed = 1.0f
+    private var ttsPitch = 1.0f
 
+    private var mediaRecorder: MediaRecorder? = null
+    private var mediaPlayer: MediaPlayer? = null
     private var isRecording = false
-    private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
-    private var playingNoteId: Long = -1L
+    private var recordingFile: File? = null
+    private var recordStartMs: Long = 0L
+    private var playingBlockId: Long = -1L
 
     private val accentColors = listOf("#E5C07B", "#7CE0C3", "#E06C75", "#61AFEF", "#D19A66")
-    private val sampleRate = 16000
+
+    private val pickImageLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        val note = editingNote ?: return@registerForActivityResult
+        if (uri != null) {
+            try {
+                val outFile = File(filesDir, "img_${System.currentTimeMillis()}.jpg")
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                }
+                note.blocks.add(NoteBlock(type = "image", filePath = outFile.absolutePath))
+                note.blocks.add(NoteBlock(type = "text", text = ""))
+                rebuildEditorBlocks(note)
+                saveNotes()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Image add failed", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.parseColor("#14171F")
         window.navigationBarColor = Color.parseColor("#14171F")
+        loadSettings()
         tts = TextToSpeech(this, this)
         loadNotes()
 
@@ -85,12 +114,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         topBar.addView(topTitle)
         root.addView(topBar)
 
-        val frame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-        }
-        contentContainer = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(-1, -1)
-        }
+        val frame = FrameLayout(this).apply { layoutParams = LinearLayout.LayoutParams(-1, 0, 1f) }
+        contentContainer = FrameLayout(this).apply { layoutParams = FrameLayout.LayoutParams(-1, -1) }
         frame.addView(contentContainer)
 
         fab = ImageButton(this).apply {
@@ -116,22 +141,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setBackgroundColor(Color.parseColor("#14171F"))
             setPadding(0, dp(10), 0, dp(10))
         }
-        listOf(
-            R.drawable.ic_notes,
-            R.drawable.ic_folder,
-            R.drawable.ic_calendar,
-            R.drawable.ic_search,
-            R.drawable.ic_more
-        ).forEachIndexed { idx, resId ->
-            val btn = ImageView(this).apply {
-                setImageResource(resId)
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
-                setOnClickListener { switchTab(idx) }
+        listOf(R.drawable.ic_notes, R.drawable.ic_folder, R.drawable.ic_calendar, R.drawable.ic_search, R.drawable.ic_more)
+            .forEachIndexed { idx, resId ->
+                val btn = ImageView(this).apply {
+                    setImageResource(resId)
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+                    setOnClickListener { switchTab(idx) }
+                }
+                navIcons.add(btn)
+                navBar.addView(btn)
             }
-            navIcons.add(btn)
-            navBar.addView(btn)
-        }
         root.addView(navBar)
         setContentView(root)
         switchTab(0)
@@ -139,13 +159,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale("hi", "IN")
+            tts?.language = if (useHindiTts) Locale("hi", "IN") else Locale("en", "IN")
+            tts?.setSpeechRate(ttsSpeed)
+            tts?.setPitch(ttsPitch)
             ttsReady = true
         }
     }
 
     private fun switchTab(index: Int) {
+        stopRecordingIfActive()
+        stopAudioPlayback()
         editingNote = null
+        editorBlocksContainer = null
         currentTab = index
         navBar.visibility = View.VISIBLE
         if (index != 0) activeFolder = null
@@ -174,7 +199,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val visible = if (activeFolder != null) notes.filter { it.folder == activeFolder } else notes
         if (visible.isEmpty()) {
             list.addView(TextView(this).apply {
-                text = "Tap + to write a full note or record audio"
+                text = "Tap + to create a note with Text, Voice Records & Images"
                 setTextColor(Color.parseColor("#7D8597"))
                 gravity = Gravity.CENTER
                 setPadding(dp(24), dp(80), dp(24), dp(24))
@@ -205,10 +230,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         row.addView(TextView(this).apply {
             text = applyHighlight(note.title.ifBlank { "Untitled Note" }, highlight)
             textSize = 17f
@@ -223,71 +245,59 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         })
         body.addView(row)
 
-        val audioRow = LinearLayout(this).apply {
+        val audioBlocks = note.blocks.filter { it.type == "audio" && File(it.filePath).exists() }
+        val firstAudio = audioBlocks.firstOrNull()
+        val imgCount = note.blocks.count { it.type == "image" }
+
+        val infoRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, 0)
+            setPadding(0, dp(8), 0, 0)
         }
-        val hasAudio = note.audioPath != null && File(note.audioPath!!).exists()
-        val isPlayingThis = playingNoteId == note.id
-        audioRow.addView(ImageButton(this).apply {
+        val isPlayingThis = firstAudio != null && playingBlockId == firstAudio.id
+        infoRow.addView(ImageButton(this).apply {
             setImageResource(if (isPlayingThis) R.drawable.ic_stop else R.drawable.ic_play)
             setBackgroundColor(Color.TRANSPARENT)
             layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
             setOnClickListener {
-                if (hasAudio) togglePlayAudio(note)
+                if (firstAudio != null) togglePlayBlock(firstAudio)
                 else openFullNoteEditor(note)
             }
         })
-        val wave = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, dp(24), 1f).apply { setMargins(dp(8), 0, dp(8), 0) }
-        }
-        listOf(8, 16, 12, 22, 14, 20, 10, 18, 24, 14, 10, 19, 15, 9, 21, 13, 17, 11).forEachIndexed { idx, h ->
-            wave.addView(View(this).apply {
-                setBackgroundColor(
-                    Color.parseColor(
-                        if (isPlayingThis && idx % 2 == 0) "#E5C07B"
-                        else if (hasAudio) "#7CE0C3"
-                        else "#3B4254"
-                    )
-                )
-                layoutParams = LinearLayout.LayoutParams(dp(3), dp(h)).apply { setMargins(dp(2), 0, dp(2), 0) }
-            })
-        }
-        audioRow.addView(wave)
-
-        if (hasAudio) {
-            audioRow.addView(TextView(this).apply {
-                text = formatDuration(note.durationSec)
-                textSize = 12f
-                setTextColor(Color.parseColor("#7CE0C3"))
-                setPadding(0, 0, dp(8), 0)
-            })
-        }
-
-        audioRow.addView(ImageButton(this).apply {
+        infoRow.addView(TextView(this).apply {
+            val parts = mutableListOf<String>()
+            if (audioBlocks.isNotEmpty()) parts.add("${audioBlocks.size} audio")
+            if (imgCount > 0) parts.add("$imgCount img")
+            text = if (parts.isEmpty()) "Tap to write or record" else parts.joinToString(" • ")
+            textSize = 13f
+            setTextColor(if (audioBlocks.isNotEmpty()) Color.parseColor("#7CE0C3") else Color.parseColor("#7D8597"))
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        })
+        infoRow.addView(ImageButton(this).apply {
             setImageResource(R.drawable.ic_tts)
             setBackgroundColor(Color.TRANSPARENT)
             layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
-            setOnClickListener { speakText(note.title + ". " + note.content) }
+            setOnClickListener { speakText(getFullNoteText(note)) }
         })
-        body.addView(audioRow)
+        body.addView(infoRow)
         card.addView(body)
         return card
     }
 
-    // ---------- FULL-SCREEN NOTE EDITOR (UNLIMITED WORDS + MIC + TTS) ----------
+    // ---------- FULL-SCREEN BLOCK EDITOR (100+ RECORDS + TEXT + IMAGES) ----------
     private fun openFullNoteEditor(existing: NoteItem?) {
         val isNew = existing == null
         val note = existing ?: NoteItem(
             title = "",
-            content = "",
             folder = activeFolder ?: "rough",
             timeLabel = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date()),
             accentHex = accentColors[notes.size % accentColors.size]
         )
+        // Migrate old single-text note into blocks if needed
+        if (note.blocks.isEmpty()) {
+            note.blocks.add(NoteBlock(type = "text", text = note.content))
+        }
         editingNote = note
         fab.visibility = View.GONE
         navBar.visibility = View.GONE
@@ -300,14 +310,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             layoutParams = FrameLayout.LayoutParams(-1, -1)
         }
 
-        // Scrollable Note Writing Area (supports lakhs of words)
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
             isFillViewport = true
         }
         val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(24))
+            setPadding(dp(16), dp(12), dp(16), dp(24))
         }
 
         val titleEt = EditText(this).apply {
@@ -318,13 +327,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setTextColor(Color.parseColor("#F2F4F8"))
             setHintTextColor(Color.parseColor("#6B7280"))
             setBackgroundColor(Color.TRANSPARENT)
-            setPadding(0, dp(4), 0, dp(10))
+            setPadding(0, dp(4), 0, dp(8))
         }
-
         val metaRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
         val folderEt = EditText(this).apply {
             hint = "Folder (e.g. rough)"
@@ -332,10 +340,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             textSize = 13f
             setTextColor(Color.parseColor("#E5C07B"))
             setHintTextColor(Color.parseColor("#6B7280"))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#191C24"))
-                cornerRadius = dp(8).toFloat()
-            }
+            background = GradientDrawable().apply { setColor(Color.parseColor("#191C24")); cornerRadius = dp(8).toFloat() }
             setPadding(dp(10), dp(6), dp(10), dp(6))
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
@@ -343,13 +348,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             text = if (useHindiTts) "TTS: HI" else "TTS: EN"
             textSize = 12f
             setTextColor(Color.parseColor("#0E1015"))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E5C07B"))
-                cornerRadius = dp(8).toFloat()
-            }
+            background = GradientDrawable().apply { setColor(Color.parseColor("#E5C07B")); cornerRadius = dp(8).toFloat() }
             layoutParams = LinearLayout.LayoutParams(-2, dp(36)).apply { setMargins(dp(10), 0, 0, 0) }
             setOnClickListener {
                 useHindiTts = !useHindiTts
+                saveSettings()
                 text = if (useHindiTts) "TTS: HI" else "TTS: EN"
                 tts?.language = if (useHindiTts) Locale("hi", "IN") else Locale("en", "IN")
             }
@@ -357,120 +360,96 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         metaRow.addView(folderEt)
         metaRow.addView(langBtn)
 
-        val audioStatusTv = TextView(this).apply {
-            val hasAudio = note.audioPath != null && File(note.audioPath!!).exists()
-            text = if (hasAudio) "Voice note saved (${formatDuration(note.durationSec)}) • C++ De-noise"
-                   else "No voice recorded yet"
+        val statusTv = TextView(this).apply {
+            val count = note.blocks.count { it.type == "audio" }
+            text = "$count voice record(s) in this note"
             textSize = 12f
             setTextColor(Color.parseColor("#7CE0C3"))
-            setPadding(0, dp(2), 0, dp(8))
+            setPadding(0, 0, 0, dp(8))
         }
+        editorStatusTv = statusTv
 
-        val divider = View(this).apply {
-            setBackgroundColor(Color.parseColor("#252A36"))
-            layoutParams = LinearLayout.LayoutParams(-1, dp(1)).apply { setMargins(0, dp(2), 0, dp(10)) }
+        val blocksBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
         }
-
-        val contentEt = EditText(this).apply {
-            hint = "Yahan kitna bhi lamba note likho (hazaaron / lakhon shabd)..."
-            setText(note.content)
-            textSize = 16.5f
-            setLineSpacing(dp(4).toFloat(), 1.15f)
-            setTextColor(Color.parseColor("#F2F4F8"))
-            setHintTextColor(Color.parseColor("#6B7280"))
-            gravity = Gravity.TOP or Gravity.START
-            setBackgroundColor(Color.TRANSPARENT)
-            layoutParams = LinearLayout.LayoutParams(-1, -1)
-        }
+        editorBlocksContainer = blocksBox
 
         inner.addView(titleEt)
         inner.addView(metaRow)
-        inner.addView(audioStatusTv)
-        inner.addView(divider)
-        inner.addView(contentEt)
+        inner.addView(statusTv)
+        inner.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#252A36"))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1)).apply { setMargins(0, 0, 0, dp(10)) }
+        })
+        inner.addView(blocksBox)
         scroll.addView(inner)
         root.addView(scroll)
 
-        // Bottom Editor Action Bar (Record / Play / TTS / Save / Delete)
+        rebuildEditorBlocks(note)
+
+        // Bottom Toolbar: Record | Image | TTS | Save
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#14171F"))
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(8), dp(10), dp(8), dp(10))
         }
-
         val recBtn = Button(this).apply {
             text = "Record"
             textSize = 12f
             setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E06C75"))
-                cornerRadius = dp(10).toFloat()
-            }
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(0, 0, dp(4), 0) }
+            background = GradientDrawable().apply { setColor(Color.parseColor("#E06C75")); cornerRadius = dp(10).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1.1f).apply { setMargins(0, 0, dp(4), 0) }
         }
-        val playBtn = Button(this).apply {
-            text = "Play"
+        val imgBtn = Button(this).apply {
+            text = "Image"
             textSize = 12f
-            setTextColor(Color.parseColor("#0E1015"))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#7CE0C3"))
-                cornerRadius = dp(10).toFloat()
-            }
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply { setColor(Color.parseColor("#3B4254")); cornerRadius = dp(10).toFloat() }
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 0.9f).apply { setMargins(dp(4), 0, dp(4), 0) }
         }
         val ttsBtn = Button(this).apply {
             text = "TTS"
             textSize = 12f
             setTextColor(Color.parseColor("#0E1015"))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E5C07B"))
-                cornerRadius = dp(10).toFloat()
-            }
+            background = GradientDrawable().apply { setColor(Color.parseColor("#E5C07B")); cornerRadius = dp(10).toFloat() }
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 0.8f).apply { setMargins(dp(4), 0, dp(4), 0) }
         }
         val saveBtn = Button(this).apply {
             text = "Save"
             textSize = 12f
             setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#61AFEF"))
-                cornerRadius = dp(10).toFloat()
-            }
+            background = GradientDrawable().apply { setColor(Color.parseColor("#61AFEF")); cornerRadius = dp(10).toFloat() }
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 0.9f).apply { setMargins(dp(4), 0, 0, 0) }
         }
 
         recBtn.setOnClickListener {
             if (!isRecording) {
-                if (ensureMicPermission()) startRecordingWithDenoise(note, audioStatusTv, recBtn)
+                if (ensureMicPermission()) startM4aRecording(note, recBtn, statusTv)
             } else {
-                isRecording = false
-                recBtn.text = "Record"
+                finishM4aRecording(note, recBtn, statusTv)
             }
         }
-        playBtn.setOnClickListener {
-            if (note.audioPath != null && File(note.audioPath!!).exists()) {
-                togglePlayAudio(note)
-            } else {
-                Toast.makeText(this, "Pehle Record button se aawaaz record karo", Toast.LENGTH_SHORT).show()
-            }
+        imgBtn.setOnClickListener {
+            pickImageLauncher.launch("image/*")
         }
         ttsBtn.setOnClickListener {
-            val fullText = titleEt.text.toString() + ". " + contentEt.text.toString()
             if (tts?.isSpeaking == true) {
                 tts?.stop()
                 ttsBtn.text = "TTS"
             } else {
-                speakText(fullText)
+                speakText(titleEt.text.toString() + ". " + getFullNoteText(note))
                 ttsBtn.text = "Stop"
             }
         }
         saveBtn.setOnClickListener {
-            isRecording = false
+            stopRecordingIfActive()
+            stopAudioPlayback()
             tts?.stop()
             note.title = titleEt.text.toString().trim().ifBlank { "Untitled Note" }
             note.folder = folderEt.text.toString().trim().ifBlank { "rough" }
-            note.content = contentEt.text.toString()
+            note.content = getFullNoteText(note)
             note.timeLabel = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
             if (isNew) notes.add(0, note)
             saveNotes()
@@ -478,14 +457,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         bar.addView(recBtn)
-        bar.addView(playBtn)
+        bar.addView(imgBtn)
         bar.addView(ttsBtn)
         bar.addView(saveBtn)
         root.addView(bar)
 
-        // Delete button if editing existing note
         if (!isNew) {
-            val delBtn = TextView(this).apply {
+            root.addView(TextView(this).apply {
                 text = "Delete this note"
                 textSize = 12f
                 gravity = Gravity.CENTER
@@ -494,9 +472,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 setOnClickListener {
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle("Delete Note?")
-                        .setMessage("Ye note aur iska audio hamesha ke liye delete ho jayega.")
+                        .setMessage("Ye note aur iske saare records/images delete ho jayenge.")
                         .setPositiveButton("Delete") { _, _ ->
-                            note.audioPath?.let { File(it).delete() }
+                            note.blocks.forEach { if (it.filePath.isNotBlank()) File(it.filePath).delete() }
                             notes.remove(existing)
                             saveNotes()
                             switchTab(0)
@@ -504,16 +482,225 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         .setNegativeButton("Cancel", null)
                         .show()
                 }
-            }
-            root.addView(delBtn)
+            })
         }
-
         contentContainer.addView(root)
+    }
+
+    private fun rebuildEditorBlocks(note: NoteItem) {
+        val box = editorBlocksContainer ?: return
+        box.removeAllViews()
+        var audioIndex = 0
+        note.blocks.forEachIndexed { idx, block ->
+            when (block.type) {
+                "text" -> {
+                    val et = EditText(this).apply {
+                        hint = if (idx == 0) "Yahan note likho..." else "Aage likho..."
+                        setText(block.text)
+                        textSize = 16.5f
+                        setLineSpacing(dp(4).toFloat(), 1.15f)
+                        setTextColor(Color.parseColor("#F2F4F8"))
+                        setHintTextColor(Color.parseColor("#5C6370"))
+                        setBackgroundColor(Color.TRANSPARENT)
+                        setPadding(0, dp(6), 0, dp(6))
+                        addTextChangedListener(object : TextWatcher {
+                            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
+                                block.text = s?.toString() ?: ""
+                            }
+                            override fun afterTextChanged(s: Editable?) {}
+                        })
+                    }
+                    box.addView(et)
+                }
+                "audio" -> {
+                    audioIndex++
+                    val num = audioIndex
+                    val isPlayingThis = playingBlockId == block.id
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#191C24"))
+                            cornerRadius = dp(12).toFloat()
+                            setStroke(dp(1), Color.parseColor(if (isPlayingThis) "#E5C07B" else "#2A3040"))
+                        }
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(6), 0, dp(6)) }
+                    }
+                    val playBtn = ImageButton(this).apply {
+                        setImageResource(if (isPlayingThis) R.drawable.ic_stop else R.drawable.ic_play)
+                        setBackgroundColor(Color.TRANSPARENT)
+                        layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+                        setOnClickListener { togglePlayBlock(block) }
+                    }
+                    val label = TextView(this).apply {
+                        text = if (isPlayingThis) "Playing Record #$num..." else "Record #$num  •  ${formatDuration(block.durationSec)}"
+                        textSize = 14f
+                        setTextColor(Color.parseColor(if (isPlayingThis) "#E5C07B" else "#7CE0C3"))
+                        setPadding(dp(8), 0, dp(8), 0)
+                        layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    }
+                    val del = TextView(this).apply {
+                        text = "X"
+                        textSize = 14f
+                        setTextColor(Color.parseColor("#E06C75"))
+                        setPadding(dp(10), dp(6), dp(10), dp(6))
+                        setOnClickListener {
+                            if (playingBlockId == block.id) stopAudioPlayback()
+                            File(block.filePath).delete()
+                            note.blocks.remove(block)
+                            rebuildEditorBlocks(note)
+                            saveNotes()
+                        }
+                    }
+                    card.addView(playBtn)
+                    card.addView(label)
+                    card.addView(del)
+                    box.addView(card)
+                }
+                "image" -> {
+                    val imgFile = File(block.filePath)
+                    if (imgFile.exists()) {
+                        val wrap = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(6), 0, dp(6)) }
+                        }
+                        val iv = ImageView(this).apply {
+                            setImageBitmap(BitmapFactory.decodeFile(imgFile.absolutePath))
+                            adjustViewBounds = true
+                            maxHeight = dp(260)
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            background = GradientDrawable().apply { setColor(Color.parseColor("#191C24")); cornerRadius = dp(10).toFloat() }
+                        }
+                        val rm = TextView(this).apply {
+                            text = "Remove image"
+                            textSize = 11f
+                            setTextColor(Color.parseColor("#E06C75"))
+                            gravity = Gravity.END
+                            setPadding(0, dp(4), dp(4), 0)
+                            setOnClickListener {
+                                imgFile.delete()
+                                note.blocks.remove(block)
+                                rebuildEditorBlocks(note)
+                                saveNotes()
+                            }
+                        }
+                        wrap.addView(iv)
+                        wrap.addView(rm)
+                        box.addView(wrap)
+                    }
+                }
+            }
+        }
+        val audioCount = note.blocks.count { it.type == "audio" }
+        editorStatusTv?.text = "$audioCount voice record(s) in this note"
+    }
+
+    // ---------- REAL .M4A RECORDING (WORKS ON ALL PHONES, CLEAR VOICE) ----------
+    private fun startM4aRecording(note: NoteItem, recBtn: Button, statusTv: TextView) {
+        val outFile = File(filesDir, "rec_${note.id}_${System.currentTimeMillis()}.m4a")
+        val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this) else @Suppress("DEPRECATION") MediaRecorder()
+        try {
+            mr.setAudioSource(MediaRecorder.AudioSource.MIC)
+            mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            mr.setAudioSamplingRate(44100)
+            mr.setAudioEncodingBitRate(96000)
+            mr.setOutputFile(outFile.absolutePath)
+            mr.prepare()
+            mr.start()
+            mediaRecorder = mr
+            recordingFile = outFile
+            recordStartMs = System.currentTimeMillis()
+            isRecording = true
+            recBtn.text = "Stop"
+            statusTv.text = "Recording... bolna shuru karo"
+        } catch (e: Exception) {
+            mr.release()
+            Toast.makeText(this, "Mic start error: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun finishM4aRecording(note: NoteItem, recBtn: Button, statusTv: TextView) {
+        val mr = mediaRecorder ?: return
+        val file = recordingFile ?: return
+        val durSec = ((System.currentTimeMillis() - recordStartMs) / 1000L).toInt().coerceAtLeast(1)
+        try { mr.stop() } catch (_: Exception) {}
+        mr.release()
+        mediaRecorder = null
+        isRecording = false
+        recBtn.text = "Record"
+
+        if (file.exists() && file.length() > 500) {
+            note.blocks.add(NoteBlock(type = "audio", filePath = file.absolutePath, durationSec = durSec))
+            note.blocks.add(NoteBlock(type = "text", text = ""))
+            saveNotes()
+            rebuildEditorBlocks(note)
+            statusTv.text = "Added record (${formatDuration(durSec)}) • Tap Play!"
+        } else {
+            statusTv.text = "Recording too short"
+        }
+    }
+
+    private fun stopRecordingIfActive() {
+        if (isRecording) {
+            try { mediaRecorder?.stop() } catch (_: Exception) {}
+            mediaRecorder?.release()
+            mediaRecorder = null
+            isRecording = false
+        }
+    }
+
+    // ---------- REAL MEDIAPLAYER PLAYBACK (100% RELIABLE PLAY BUTTON) ----------
+    private fun togglePlayBlock(block: NoteBlock) {
+        if (playingBlockId == block.id) {
+            stopAudioPlayback()
+            return
+        }
+        stopAudioPlayback()
+        val file = File(block.filePath)
+        if (!file.exists()) {
+            Toast.makeText(this, "Audio file missing", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val mp = MediaPlayer()
+            mp.setDataSource(file.absolutePath)
+            mp.setOnCompletionListener {
+                stopAudioPlayback()
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                stopAudioPlayback()
+                Toast.makeText(this, "Playback error", Toast.LENGTH_SHORT).show()
+                true
+            }
+            mp.prepare()
+            mp.start()
+            mediaPlayer = mp
+            playingBlockId = block.id
+            editingNote?.let { rebuildEditorBlocks(it) } ?: run { if (currentTab == 0) renderNotesScreen() }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Play error: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun stopAudioPlayback() {
+        try { mediaPlayer?.stop() } catch (_: Exception) {}
+        mediaPlayer?.release()
+        mediaPlayer = null
+        playingBlockId = -1L
+        editingNote?.let { rebuildEditorBlocks(it) } ?: run { if (currentTab == 0) renderNotesScreen() }
+    }
+
+    private fun getFullNoteText(note: NoteItem): String {
+        return note.blocks.filter { it.type == "text" }.joinToString("\n") { it.text }.trim()
     }
 
     override fun onBackPressed() {
         if (editingNote != null) {
-            isRecording = false
+            stopRecordingIfActive()
+            stopAudioPlayback()
             tts?.stop()
             switchTab(currentTab)
         } else {
@@ -523,99 +710,44 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     // ---------- 2. FOLDERS ----------
     private fun renderFoldersScreen() {
-        topTitle.text = "Folders"
-        contentContainer.removeAllViews()
+        topTitle.text = "Folders"; contentContainer.removeAllViews()
         val scroll = ScrollView(this)
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(90))
-        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(90)) }
         notes.groupBy { it.folder }.forEach { (folderName, items) ->
             val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#191C24"))
-                    cornerRadius = dp(12).toFloat()
-                }
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                background = GradientDrawable().apply { setColor(Color.parseColor("#191C24")); cornerRadius = dp(12).toFloat() }
                 setPadding(dp(16), dp(16), dp(16), dp(16))
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(10)) }
                 setOnClickListener { activeFolder = folderName; switchTab(0) }
             }
-            row.addView(ImageView(this).apply {
-                setImageResource(R.drawable.ic_folder)
-                setColorFilter(Color.parseColor("#7CE0C3"))
-                layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
-            })
-            row.addView(TextView(this).apply {
-                text = folderName
-                textSize = 17f
-                setTextColor(Color.parseColor("#F2F4F8"))
-                setPadding(dp(14), 0, dp(10), 0)
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-            })
-            row.addView(TextView(this).apply {
-                text = items.size.toString()
-                textSize = 13f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#E5C07B"))
-                background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_pill_gold)
-                setPadding(dp(14), dp(4), dp(14), dp(4))
-            })
+            row.addView(ImageView(this).apply { setImageResource(R.drawable.ic_folder); setColorFilter(Color.parseColor("#7CE0C3")); layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)) })
+            row.addView(TextView(this).apply { text = folderName; textSize = 17f; setTextColor(Color.parseColor("#F2F4F8")); setPadding(dp(14), 0, dp(10), 0); layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
+            row.addView(TextView(this).apply { text = items.size.toString(); textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#E5C07B")); background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_pill_gold); setPadding(dp(14), dp(4), dp(14), dp(4)) })
             list.addView(row)
         }
-        scroll.addView(list)
-        contentContainer.addView(scroll)
+        scroll.addView(list); contentContainer.addView(scroll)
     }
 
     // ---------- 3. CALENDAR ----------
     private fun renderCalendarScreen() {
-        val cal = Calendar.getInstance()
-        val monthName = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(cal.time)
-        val today = cal.get(Calendar.DAY_OF_MONTH)
-        topTitle.text = "Calendar"
-        contentContainer.removeAllViews()
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(12), dp(10), dp(12))
-        }
-        root.addView(TextView(this).apply {
-            text = monthName
-            textSize = 18f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#F2F4F8"))
-            gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, dp(14))
-        })
+        val cal = Calendar.getInstance(); val monthName = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(cal.time); val today = cal.get(Calendar.DAY_OF_MONTH)
+        topTitle.text = "Calendar"; contentContainer.removeAllViews()
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(12), dp(10), dp(12)) }
+        root.addView(TextView(this).apply { text = monthName; textSize = 18f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F2F4F8")); gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(14)) })
         val daysRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN").forEachIndexed { i, d ->
-            daysRow.addView(TextView(this).apply {
-                text = d
-                textSize = 12f
-                gravity = Gravity.CENTER
-                setTextColor(when (i) { 5 -> Color.parseColor("#61AFEF"); 6 -> Color.parseColor("#E06C75"); else -> Color.parseColor("#9AA0B0") })
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-            })
+            daysRow.addView(TextView(this).apply { text = d; textSize = 12f; gravity = Gravity.CENTER; setTextColor(when (i) { 5 -> Color.parseColor("#61AFEF"); 6 -> Color.parseColor("#E06C75"); else -> Color.parseColor("#9AA0B0") }); layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
         }
         root.addView(daysRow)
         for (w in 0 until 5) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(-1, dp(76))
-            }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(-1, dp(76)) }
             for (d in 0 until 7) {
                 val num = w * 7 + d + 1
                 row.addView(TextView(this).apply {
-                    text = if (num <= 31) num.toString() else ""
-                    textSize = 15f
-                    gravity = Gravity.TOP or Gravity.START
-                    setPadding(dp(8), dp(6), dp(6), dp(6))
+                    text = if (num <= 31) num.toString() else ""; textSize = 15f; gravity = Gravity.TOP or Gravity.START; setPadding(dp(8), dp(6), dp(6), dp(6))
                     setTextColor(when (d) { 5 -> Color.parseColor("#61AFEF"); 6 -> Color.parseColor("#E06C75"); else -> Color.parseColor("#F2F4F8") })
-                    background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#14171F"))
-                        if (num == today) setStroke(dp(2), Color.parseColor("#61AFEF"))
-                        else setStroke(1, Color.parseColor("#252A36"))
-                    }
+                    background = GradientDrawable().apply { setColor(Color.parseColor("#14171F")); if (num == today) setStroke(dp(2), Color.parseColor("#61AFEF")) else setStroke(1, Color.parseColor("#252A36")) }
                     layoutParams = LinearLayout.LayoutParams(0, -1, 1f).apply { setMargins(dp(1), dp(1), dp(1), dp(1)) }
                 })
             }
@@ -626,152 +758,73 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     // ---------- 4. SEARCH ----------
     private fun renderSearchScreen() {
-        topTitle.text = "Search"
-        contentContainer.removeAllViews()
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-        }
+        topTitle.text = "Search"; contentContainer.removeAllViews()
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(12)) }
         val et = EditText(this).apply {
-            hint = "Search notes..."
-            setText(searchQuery)
-            setTextColor(Color.parseColor("#F2F4F8"))
-            setHintTextColor(Color.parseColor("#7D8597"))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#191C24"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#D19A66"))
-            }
+            hint = "Search notes..."; setText(searchQuery); setTextColor(Color.parseColor("#F2F4F8")); setHintTextColor(Color.parseColor("#7D8597"))
+            background = GradientDrawable().apply { setColor(Color.parseColor("#191C24")); cornerRadius = dp(12).toFloat(); setStroke(dp(1), Color.parseColor("#D19A66")) }
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
         root.addView(et)
-        val resultBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(12), 0, 0)
-        }
+        val resultBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(12), 0, 0) }
         root.addView(ScrollView(this).apply { addView(resultBox) })
-        fun update(q: String) {
-            searchQuery = q
-            resultBox.removeAllViews()
-            notes.filter { q.isBlank() || it.title.contains(q, true) || it.content.contains(q, true) }
-                .forEach { resultBox.addView(buildNoteCard(it, q)) }
-        }
-        et.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { update(s?.toString() ?: "") }
-            override fun afterTextChanged(s: Editable?) {}
-        })
-        update(searchQuery)
-        contentContainer.addView(root)
+        fun update(q: String) { searchQuery = q; resultBox.removeAllViews(); notes.filter { q.isBlank() || it.title.contains(q, true) || getFullNoteText(it).contains(q, true) }.forEach { resultBox.addView(buildNoteCard(it, q)) } }
+        et.addTextChangedListener(object : TextWatcher { override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}; override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { update(s?.toString() ?: "") }; override fun afterTextChanged(s: Editable?) {} })
+        update(searchQuery); contentContainer.addView(root)
     }
 
-    // ---------- 5. MORE ----------
+    // ---------- 5. SETTINGS (TTS SPEED, PITCH, VOICE) ----------
     private fun renderMoreScreen() {
-        topTitle.text = "More"
-        contentContainer.removeAllViews()
-        val root = LinearLayout(this).apply {
+        topTitle.text = "Settings"; contentContainer.removeAllViews()
+        val scroll = ScrollView(this)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(24)) }
+        val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply { setColor(Color.parseColor("#191C24")); cornerRadius = dp(14).toFloat() }
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
-        root.addView(TextView(this).apply {
-            text = "Offline Local Mode • C++17 De-noise Active\n${notes.size} notes saved on device.\n\nTTS Voice: ${if (useHindiTts) "Hindi (hi-IN)" else "Indian English (en-IN)"}"
-            setTextColor(Color.parseColor("#0E1015"))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#7CE0C3"))
-                cornerRadius = dp(12).toFloat()
-            }
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+        card.addView(TextView(this).apply { text = "TTS Voice Settings"; textSize = 18f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#7CE0C3")); setPadding(0, 0, 0, dp(12)) })
+
+        val speedLabel = TextView(this).apply { text = String.format(Locale.US, "TTS Speed: %.2fx", ttsSpeed); setTextColor(Color.parseColor("#F2F4F8")); textSize = 15f }
+        val speedSeek = SeekBar(this).apply {
+            max = 150; progress = ((ttsSpeed - 0.5f) * 100).toInt().coerceIn(0, 150)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, u: Boolean) { ttsSpeed = 0.5f + p / 100f; speedLabel.text = String.format(Locale.US, "TTS Speed: %.2fx", ttsSpeed); tts?.setSpeechRate(ttsSpeed) }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}; override fun onStopTrackingTouch(sb: SeekBar?) { saveSettings() }
+            })
+        }
+        card.addView(speedLabel); card.addView(speedSeek)
+
+        val pitchLabel = TextView(this).apply { text = String.format(Locale.US, "TTS Pitch: %.2fx", ttsPitch); setTextColor(Color.parseColor("#F2F4F8")); textSize = 15f; setPadding(0, dp(14), 0, 0) }
+        val pitchSeek = SeekBar(this).apply {
+            max = 150; progress = ((ttsPitch - 0.5f) * 100).toInt().coerceIn(0, 150)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, u: Boolean) { ttsPitch = 0.5f + p / 100f; pitchLabel.text = String.format(Locale.US, "TTS Pitch: %.2fx", ttsPitch); tts?.setPitch(ttsPitch) }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}; override fun onStopTrackingTouch(sb: SeekBar?) { saveSettings() }
+            })
+        }
+        card.addView(pitchLabel); card.addView(pitchSeek)
+
+        card.addView(Switch(this).apply {
+            text = "Use Hindi Voice (hi-IN)"; setTextColor(Color.parseColor("#F2F4F8")); isChecked = useHindiTts; setPadding(0, dp(16), 0, dp(14))
+            setOnCheckedChangeListener { _, checked -> useHindiTts = checked; tts?.language = if (checked) Locale("hi", "IN") else Locale("en", "IN"); saveSettings() }
         })
-        contentContainer.addView(root)
-    }
 
-    // ---------- AUDIO RECORD (C++17 DE-NOISE) & PLAY ----------
-    private fun startRecordingWithDenoise(note: NoteItem, statusTv: TextView, recBtn: Button) {
-        val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        audioRecord = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf)
-        val outFile = File(filesDir, "note_${note.id}.pcm")
-        isRecording = true
-        recBtn.text = "Stop"
-        statusTv.text = "Recording... C++ De-noise ON"
-        thread {
-            val fos = FileOutputStream(outFile)
-            val buf = ShortArray(minBuf / 2)
-            audioRecord?.startRecording()
-            var total = 0
-            while (isRecording) {
-                val r = audioRecord?.read(buf, 0, buf.size) ?: 0
-                if (r > 0) {
-                    AudioEngine.denoisePcm16(buf, sampleRate, -32f)
-                    val bytes = ByteArray(r * 2)
-                    for (i in 0 until r) {
-                        val s = buf[i].toInt()
-                        bytes[i * 2] = (s and 0xFF).toByte()
-                        bytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
-                    }
-                    fos.write(bytes)
-                    total += r
-                }
-            }
-            audioRecord?.stop()
-            audioRecord?.release()
-            audioRecord = null
-            fos.close()
-            note.audioPath = outFile.absolutePath
-            note.durationSec = total / sampleRate
-            runOnUiThread {
-                statusTv.text = "Saved De-noised Audio (${formatDuration(note.durationSec)})"
-            }
-        }
-    }
+        card.addView(Button(this).apply {
+            text = "Test TTS Voice"; setTextColor(Color.parseColor("#0E1015"))
+            background = GradientDrawable().apply { setColor(Color.parseColor("#E5C07B")); cornerRadius = dp(10).toFloat() }
+            setOnClickListener { speakText(if (useHindiTts) "नमस्ते, यह आपकी आवाज़ की गति और पिच का टेस्ट है।" else "Hello, this is a test of your voice speed and pitch.") }
+        })
 
-    private fun togglePlayAudio(note: NoteItem) {
-        if (playingNoteId == note.id) {
-            playingNoteId = -1L
-            audioTrack?.stop()
-            audioTrack?.release()
-            audioTrack = null
-            if (editingNote == null && currentTab == 0) renderNotesScreen()
-            return
-        }
-        val file = File(note.audioPath ?: return)
-        if (!file.exists()) return
-        playingNoteId = note.id
-        if (editingNote == null && currentTab == 0) renderNotesScreen()
-        thread {
-            val bytes = file.readBytes()
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build()
-                )
-                .setBufferSizeInBytes(bytes.size.coerceAtLeast(4096))
-                .build()
-            audioTrack = track
-            track.play()
-            track.write(bytes, 0, bytes.size)
-            track.stop()
-            track.release()
-            playingNoteId = -1L
-            runOnUiThread {
-                if (editingNote == null && currentTab == 0) renderNotesScreen()
-            }
-        }
+        root.addView(card); scroll.addView(root); contentContainer.addView(scroll)
     }
 
     private fun speakText(text: String) {
         if (!ttsReady || text.isBlank()) return
-        // Auto-detect Devanagari Hindi vs English
         val hasDevanagari = text.any { it in '\u0900'..'\u097F' }
         tts?.language = if (hasDevanagari || useHindiTts) Locale("hi", "IN") else Locale("en", "IN")
+        tts?.setSpeechRate(ttsSpeed)
+        tts?.setPitch(ttsPitch)
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "tts")
     }
 
@@ -783,35 +836,37 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return true
     }
 
-    private fun formatDuration(sec: Int): String {
-        val m = sec / 60
-        val s = sec % 60
-        return String.format(Locale.US, "%d:%02d", m, s)
-    }
+    private fun formatDuration(sec: Int): String = String.format(Locale.US, "%d:%02d", sec / 60, sec % 60)
 
     private fun applyHighlight(text: String, query: String): CharSequence {
         if (query.isBlank()) return text
-        val span = SpannableString(text)
-        val idx = text.lowercase().indexOf(query.lowercase())
-        if (idx >= 0) {
-            span.setSpan(BackgroundColorSpan(Color.parseColor("#D19A66")), idx, idx + query.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            span.setSpan(ForegroundColorSpan(Color.parseColor("#0E1015")), idx, idx + query.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
+        val span = SpannableString(text); val idx = text.lowercase().indexOf(query.lowercase())
+        if (idx >= 0) { span.setSpan(BackgroundColorSpan(Color.parseColor("#D19A66")), idx, idx + query.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE); span.setSpan(ForegroundColorSpan(Color.parseColor("#0E1015")), idx, idx + query.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
         return span
+    }
+
+    private fun saveSettings() {
+        getSharedPreferences("voicenote_settings", Context.MODE_PRIVATE).edit()
+            .putFloat("ttsSpeed", ttsSpeed).putFloat("ttsPitch", ttsPitch).putBoolean("useHindiTts", useHindiTts).apply()
+    }
+
+    private fun loadSettings() {
+        val sp = getSharedPreferences("voicenote_settings", Context.MODE_PRIVATE)
+        ttsSpeed = sp.getFloat("ttsSpeed", 1.0f); ttsPitch = sp.getFloat("ttsPitch", 1.0f); useHindiTts = sp.getBoolean("useHindiTts", true)
     }
 
     private fun saveNotes() {
         val arr = JSONArray()
-        notes.forEach {
+        notes.forEach { n ->
+            val bArr = JSONArray()
+            n.blocks.forEach { b ->
+                bArr.put(JSONObject().apply {
+                    put("id", b.id); put("type", b.type); put("text", b.text); put("filePath", b.filePath); put("durationSec", b.durationSec)
+                })
+            }
             arr.put(JSONObject().apply {
-                put("id", it.id)
-                put("title", it.title)
-                put("content", it.content)
-                put("folder", it.folder)
-                put("timeLabel", it.timeLabel)
-                put("accentHex", it.accentHex)
-                put("audioPath", it.audioPath ?: "")
-                put("durationSec", it.durationSec)
+                put("id", n.id); put("title", n.title); put("content", n.content); put("folder", n.folder)
+                put("timeLabel", n.timeLabel); put("accentHex", n.accentHex); put("blocks", bArr)
             })
         }
         getSharedPreferences("voicenote_db", Context.MODE_PRIVATE).edit().putString("notes", arr.toString()).apply()
@@ -820,28 +875,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun loadNotes() {
         val raw = getSharedPreferences("voicenote_db", Context.MODE_PRIVATE).getString("notes", null) ?: run {
             notes.add(NoteItem(1, "Hamko kal kama hai", "Kal subah kaam complete karna hai.", "rough", "8:27 pm", "#E5C07B"))
-            notes.add(NoteItem(2, "Math pdf maker 2", "Pinnacle 6000 shortcuts set.", "pdf making", "22 Dec", "#7CE0C3"))
-            notes.add(NoteItem(3, "Parmar Sir GS Revision", "Polity & History quick revision notes.", "parmar sir reading", "19 Dec", "#E06C75"))
+            notes.add(NoteItem(2, "Parmar Sir GS Revision", "Polity & History quick revision notes.", "parmar sir reading", "19 Dec", "#E06C75"))
             return
         }
         val arr = JSONArray(raw)
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            notes.add(
-                NoteItem(
-                    o.getLong("id"),
-                    o.getString("title"),
-                    o.getString("content"),
-                    o.optString("folder", "rough"),
-                    o.optString("timeLabel", ""),
-                    o.optString("accentHex", "#E5C07B"),
-                    o.optString("audioPath", "").ifBlank { null },
-                    o.optInt("durationSec", 0)
-                )
-            )
+            val blocks = mutableListOf<NoteBlock>()
+            val bArr = o.optJSONArray("blocks")
+            if (bArr != null) {
+                for (j in 0 until bArr.length()) {
+                    val b = bArr.getJSONObject(j)
+                    blocks.add(NoteBlock(b.getLong("id"), b.getString("type"), b.optString("text", ""), b.optString("filePath", ""), b.optInt("durationSec", 0)))
+                }
+            }
+            notes.add(NoteItem(o.getLong("id"), o.getString("title"), o.optString("content", ""), o.optString("folder", "rough"), o.optString("timeLabel", ""), o.optString("accentHex", "#E5C07B"), null, 0, blocks))
         }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-    override fun onDestroy() { tts?.shutdown(); super.onDestroy() }
+    override fun onDestroy() { stopRecordingIfActive(); stopAudioPlayback(); tts?.shutdown(); super.onDestroy() }
 }
