@@ -15,7 +15,8 @@ Java_com_abhishek_voicenote_AudioEngine_denoisePcm16(
     jshort* samples = env->GetShortArrayElements(pcmData, nullptr);
     if (!samples) return;
 
-    float rc = 1.0f / (2.0f * 3.14159265f * 120.0f);
+    // Gentle high-pass filter (~85 Hz) to remove only low rumble/wind
+    float rc = 1.0f / (2.0f * 3.14159265f * 85.0f);
     float dt = 1.0f / static_cast<float>(sampleRate);
     float alpha = rc / (rc + dt);
 
@@ -30,11 +31,12 @@ Java_com_abhishek_voicenote_AudioEngine_denoisePcm16(
         prevIn = x;
         prevOut = y;
 
-        float targetGain = (std::abs(y) < gateLinear) ? 0.08f : 1.0f;
-        envGain = envGain * 0.992f + targetGain * 0.008f;
+        // Soft noise gate: never mute normal voice, only gently lower silence floor
+        float targetGain = (std::abs(y) < gateLinear) ? 0.35f : 1.0f;
+        envGain = envGain * 0.985f + targetGain * 0.015f;
 
-        float out = y * envGain * 1.15f;
-        out = std::clamp(out, -32767.0f, 32767.0f);
+        // Mild vocal gain boost (1.4x) so recorded voice is loud and clear
+        float out = std::clamp(y * envGain * 1.4f, -32767.0f, 32767.0f);
         samples[i] = static_cast<jshort>(out);
     }
 
