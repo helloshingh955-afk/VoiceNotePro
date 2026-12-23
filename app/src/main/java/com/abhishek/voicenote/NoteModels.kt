@@ -21,5 +21,7 @@ data class NoteItem(
     val blocks: MutableList<NoteBlock> = mutableListOf(),
     var isPinned: Boolean = false,
     var isFavorite: Boolean = false,
-    var isArchived: Boolean = false
+    var isArchived: Boolean = false,
+    var deletedAt: Long = 0L, // > 0 means in Bin
+    var bgHex: String = "#0E1015" // per-note background color
 )
