@@ -3,6 +3,9 @@ package com.abhishek.voicenote
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.drawable.Icon
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
@@ -53,6 +56,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val navIcons = mutableListOf<ImageView>()
 
     private val notes = mutableListOf<NoteItem>()
+    private val selectedNoteIds = mutableSetOf<Long>()
+    private val customFolders = mutableSetOf<String>()
     private var currentTab = 0
     private var activeFolder: String? = null
     private var searchQuery = ""
@@ -195,10 +200,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         root.addView(navBar)
         setContentView(root)
         switchTab(0)
+        handleShortcutIntent(intent)
         handleIncomingShare(intent)
     }
 
     override fun onNewIntent(intent: Intent?) { super.onNewIntent(intent); intent?.let { handleIncomingShare(it) } }
+
+    
+    private fun handleShortcutIntent(intent: Intent) {
+        val noteId = intent.getLongExtra("open_note_id", -1L)
+        if (noteId != -1L) {
+            notes.firstOrNull { it.id == noteId }?.let { openFullNoteEditor(it) }
+        }
+    }
 
     private fun handleIncomingShare(intent: Intent) {
         if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("image/") == true) {
@@ -233,28 +247,107 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun renderNotesScreen() {
-        topTitle.text = activeFolder?.replaceFirstChar { it.uppercase() } ?: "VoiceNote Pro"
+        val folderTitle = when (activeFolder) {
+            "__favorites__" -> "Favorites"
+            "__archive__" -> "Archive"
+            null -> "VoiceNote Pro"
+            else -> activeFolder!!.replaceFirstChar { it.uppercase() }
+        }
+        topTitle.text = if (selectedNoteIds.isNotEmpty()) "${selectedNoteIds.size} selected" else folderTitle
         contentContainer.removeAllViews()
-        val scroll = ScrollView(this)
+
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = FrameLayout.LayoutParams(-1, -1) }
+
+        if (selectedNoteIds.isNotEmpty()) {
+            val selBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(Color.parseColor("#1D222D"))
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+            }
+            fun selBtn(label: String, colorHex: String, onClick: () -> Unit): TextView {
+                return TextView(this).apply {
+                    text = label; textSize = 13f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                    setTextColor(Color.parseColor(colorHex))
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    setOnClickListener { onClick() }
+                }
+            }
+            selBar.addView(selBtn("Share", "#61AFEF") {
+                val chosen = notes.filter { it.id in selectedNoteIds }
+                val combined = chosen.joinToString("\n\n┅┅┅┅┅┅┅┅┅┅\n\n") {
+                    "${it.title}\n${getFullNotePlainText(it)}"
+                }
+                shareText(combined)
+            })
+            selBar.addView(selBtn("Delete", "#E06C75") {
+                AlertDialog.Builder(this).setTitle("Delete ${selectedNoteIds.size} note(s)?")
+                    .setPositiveButton("Delete") { _, _ ->
+                        val toDel = notes.filter { it.id in selectedNoteIds }
+                        toDel.forEach { n -> n.blocks.forEach { if (it.filePath.isNotBlank()) File(it.filePath).delete() } }
+                        notes.removeAll(toDel)
+                        selectedNoteIds.clear()
+                        saveNotes(); renderNotesScreen()
+                    }.setNegativeButton("Cancel", null).show()
+            })
+            selBar.addView(selBtn("Cancel", "#9AA0B0") {
+                selectedNoteIds.clear()
+                renderNotesScreen()
+            })
+            root.addView(selBar)
+        }
+
+        val scroll = ScrollView(this).apply { layoutParams = LinearLayout.LayoutParams(-1, 0, 1f) }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(90)) }
-        val visible = if (activeFolder != null) notes.filter { it.folder == activeFolder } else notes
-        if (visible.isEmpty()) list.addView(TextView(this).apply { text = "Tap + to create a note"; setTextColor(Color.parseColor("#7D8597")); gravity = Gravity.CENTER; setPadding(dp(24), dp(80), dp(24), dp(24)) })
+
+        val filtered = when (activeFolder) {
+            "__favorites__" -> notes.filter { it.isFavorite && !it.isArchived }
+            "__archive__" -> notes.filter { it.isArchived }
+            null -> notes.filter { !it.isArchived }
+            else -> notes.filter { it.folder == activeFolder && !it.isArchived }
+        }
+        val visible = filtered.sortedByDescending { it.isPinned }
+
+        if (visible.isEmpty()) list.addView(TextView(this).apply { text = "No notes here"; setTextColor(Color.parseColor("#7D8597")); gravity = Gravity.CENTER; setPadding(dp(24), dp(80), dp(24), dp(24)) })
         else visible.forEach { list.addView(buildNoteCard(it)) }
-        scroll.addView(list); contentContainer.addView(scroll)
+        scroll.addView(list); root.addView(scroll); contentContainer.addView(root)
     }
 
     private fun buildNoteCard(note: NoteItem, highlight: String = ""): View {
+        val isSelected = note.id in selectedNoteIds
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = GradientDrawable().apply { setColor(Color.parseColor("#191C24")); cornerRadius = dp(12).toFloat() }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isSelected) "#263248" else "#191C24"))
+                cornerRadius = dp(12).toFloat()
+                if (isSelected) setStroke(dp(2), Color.parseColor("#7CE0C3"))
+            }
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(10)) }
-            setOnClickListener { openFullNoteEditor(note, highlight) }
+            setOnClickListener {
+                if (selectedNoteIds.isNotEmpty()) {
+                    if (note.id in selectedNoteIds) selectedNoteIds.remove(note.id) else selectedNoteIds.add(note.id)
+                    renderNotesScreen()
+                } else {
+                    openFullNoteEditor(note, highlight)
+                }
+            }
+            setOnLongClickListener {
+                if (note.id in selectedNoteIds) selectedNoteIds.remove(note.id) else selectedNoteIds.add(note.id)
+                renderNotesScreen()
+                true
+            }
         }
         card.addView(View(this).apply { setBackgroundColor(Color.parseColor(note.accentHex)); layoutParams = LinearLayout.LayoutParams(dp(4), -1) })
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(10), dp(14), dp(10)); layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        row.addView(TextView(this).apply { text = applyHighlight(note.title.ifBlank { "Untitled Note" }, highlight); textSize = 17f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F2F4F8")); layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
-        row.addView(TextView(this).apply { text = note.timeLabel; textSize = 12f; setTextColor(Color.parseColor("#9AA0B0")) })
+        val prefix = (if (note.isPinned) "📌 " else "") + (if (note.isFavorite) "⭐ " else "")
+        row.addView(TextView(this).apply { text = applyHighlight(prefix + note.title.ifBlank { "Untitled Note" }, highlight); textSize = 17f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F2F4F8")); layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
+        row.addView(TextView(this).apply { text = note.timeLabel; textSize = 11f; setTextColor(Color.parseColor("#9AA0B0")); setPadding(dp(4), 0, dp(4), 0) })
+        row.addView(TextView(this).apply {
+            text = "⋮"; textSize = 18f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#C5CBD8"))
+            setPadding(dp(8), 0, dp(2), 0)
+            setOnClickListener { showNoteOptionsMenu(this, note) }
+        })
         body.addView(row)
         val audioBlocks = note.blocks.filter { it.type == "audio" && File(it.filePath).exists() }
         val firstAudio = audioBlocks.firstOrNull()
@@ -899,12 +992,45 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun renderFoldersScreen() {
         topTitle.text = "Folders"; contentContainer.removeAllViews()
         val scroll = ScrollView(this); val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(90)) }
-        notes.groupBy { it.folder }.forEach { (folderName, items) ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; background = GradientDrawable().apply { setColor(Color.parseColor("#191C24")); cornerRadius = dp(12).toFloat() }; setPadding(dp(16), dp(16), dp(16), dp(16)); layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(10)) }; setOnClickListener { activeFolder = folderName; switchTab(0) } }
-            row.addView(ImageView(this).apply { setImageResource(R.drawable.ic_folder); setColorFilter(Color.parseColor("#7CE0C3")); layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)) })
-            row.addView(TextView(this).apply { text = folderName; textSize = 17f; setTextColor(Color.parseColor("#F2F4F8")); setPadding(dp(14), 0, dp(10), 0); layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
-            row.addView(TextView(this).apply { text = items.size.toString(); textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#E5C07B")); background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_pill_gold); setPadding(dp(14), dp(4), dp(14), dp(4)) })
+
+        fun addFolderRow(label: String, key: String, count: Int, tintHex: String) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                background = GradientDrawable().apply { setColor(Color.parseColor("#191C24")); cornerRadius = dp(12).toFloat() }
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(10)) }
+                setOnClickListener { activeFolder = key; switchTab(0) }
+            }
+            row.addView(ImageView(this).apply { setImageResource(R.drawable.ic_folder); setColorFilter(Color.parseColor(tintHex)); layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)) })
+            row.addView(TextView(this).apply { text = label; textSize = 17f; setTextColor(Color.parseColor("#F2F4F8")); setPadding(dp(14), 0, dp(10), 0); layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
+            row.addView(TextView(this).apply { text = count.toString(); textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#E5C07B")); background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_pill_gold); setPadding(dp(14), dp(4), dp(14), dp(4)) })
             list.addView(row)
+        }
+
+        // Virtual folders: Favorites & Archive
+        addFolderRow("Favorites", "__favorites__", notes.count { it.isFavorite && !it.isArchived }, "#E5C07B")
+        addFolderRow("Archive", "__archive__", notes.count { it.isArchived }, "#9AA0B0")
+
+        // Create New Folder button
+        list.addView(Button(this).apply {
+            text = "+ Create New Folder"
+            setTextColor(Color.parseColor("#0E1015"))
+            background = GradientDrawable().apply { setColor(Color.parseColor("#7CE0C3")); cornerRadius = dp(10).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(2), 0, dp(12)) }
+            setOnClickListener {
+                val et = EditText(this@MainActivity).apply { hint = "Folder name" }
+                AlertDialog.Builder(this@MainActivity).setTitle("New Folder").setView(et).setPositiveButton("Create") { _, _ ->
+                    val name = et.text.toString().trim()
+                    if (name.isNotEmpty()) { customFolders.add(name); renderFoldersScreen() }
+                }.setNegativeButton("Cancel", null).show()
+            }
+        })
+
+        // Regular folders
+        val allNames = (notes.filter { !it.isArchived }.map { it.folder } + customFolders).filter { it.isNotBlank() }.distinct().sorted()
+        allNames.forEach { folderName ->
+            val cnt = notes.count { it.folder == folderName && !it.isArchived }
+            addFolderRow(folderName, folderName, cnt, "#7CE0C3")
         }
         scroll.addView(list); contentContainer.addView(scroll)
     }
@@ -1055,7 +1181,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         notes.forEach { n ->
             val bArr = JSONArray()
             n.blocks.forEach { b -> bArr.put(JSONObject().apply { put("id", b.id); put("type", b.type); put("text", b.text); put("filePath", b.filePath); put("durationSec", b.durationSec); put("indent", b.indent) }) }
-            arr.put(JSONObject().apply { put("id", n.id); put("title", n.title); put("content", n.content); put("folder", n.folder); put("timeLabel", n.timeLabel); put("accentHex", n.accentHex); put("blocks", bArr) })
+            arr.put(JSONObject().apply { put("id", n.id); put("title", n.title); put("content", n.content); put("folder", n.folder); put("timeLabel", n.timeLabel); put("accentHex", n.accentHex); put("isPinned", n.isPinned); put("isFavorite", n.isFavorite); put("isArchived", n.isArchived); put("blocks", bArr) })
         }
         getSharedPreferences("voicenote_db", Context.MODE_PRIVATE).edit().putString("notes", arr.toString()).apply()
     }
@@ -1066,7 +1192,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i); val blocks = mutableListOf<NoteBlock>(); val bArr = o.optJSONArray("blocks")
             if (bArr != null) { for (j in 0 until bArr.length()) { val b = bArr.getJSONObject(j); blocks.add(NoteBlock(b.getLong("id"), b.getString("type"), b.optString("text", ""), b.optString("filePath", ""), b.optInt("durationSec", 0), b.optInt("indent", 0))) } }
-            notes.add(NoteItem(o.getLong("id"), o.getString("title"), o.optString("content", ""), o.optString("folder", "rough"), o.optString("timeLabel", ""), o.optString("accentHex", "#E5C07B"), null, 0, blocks))
+            notes.add(NoteItem(o.getLong("id"), o.getString("title"), o.optString("content", ""), o.optString("folder", "rough"), o.optString("timeLabel", ""), o.optString("accentHex", "#E5C07B"), null, 0, blocks, o.optBoolean("isPinned", false), o.optBoolean("isFavorite", false), o.optBoolean("isArchived", false)))
         }
     }
 

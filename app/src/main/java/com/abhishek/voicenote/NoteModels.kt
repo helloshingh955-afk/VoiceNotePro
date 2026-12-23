@@ -3,10 +3,10 @@ package com.abhishek.voicenote
 data class NoteBlock(
     val id: Long = System.nanoTime(),
     val type: String, // "text", "audio", "image", "divider"
-    var text: String = "", // HTML supported for rich text (bold/color/highlight/underline)
+    var text: String = "",
     var filePath: String = "",
     var durationSec: Int = 0,
-    var indent: Int = 0 // 0..6 for Notion-style indent
+    var indent: Int = 0
 )
 
 data class NoteItem(
@@ -18,5 +18,8 @@ data class NoteItem(
     var accentHex: String = "#E5C07B",
     var audioPath: String? = null,
     var durationSec: Int = 0,
-    val blocks: MutableList<NoteBlock> = mutableListOf()
+    val blocks: MutableList<NoteBlock> = mutableListOf(),
+    var isPinned: Boolean = false,
+    var isFavorite: Boolean = false,
+    var isArchived: Boolean = false
 )
