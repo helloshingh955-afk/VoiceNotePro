@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_primary">#0E1015</color>
+    <color name="bg_card">#191C24</color>
+    <color name="accent_teal">#7CE0C3</color>
+    <color name="accent_gold">#E5C07B</color>
+    <color name="pill_gold_bg">#3A3318</color>
+</resources>
