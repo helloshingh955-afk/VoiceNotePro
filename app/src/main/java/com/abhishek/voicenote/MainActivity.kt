@@ -120,6 +120,26 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (uri != null) importBackupZip(uri)
     }
 
+    private var autoBackupUriStr: String? = null
+    private var lastAutoBackupWeek: String = ""
+    private var autoBackupEnabled: Boolean = true
+
+    private val autoBackupPickLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (_: Exception) {}
+            autoBackupUriStr = uri.toString()
+            saveSettings()
+            exportBackupZip(uri, silent = false)
+            markAutoBackupDone()
+            if (currentTab == 4) renderMoreScreen()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.parseColor("#14171F")
@@ -127,6 +147,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         loadSettings()
         tts = TextToSpeech(this, this)
         loadNotes()
+        checkAndRunSundayAutoBackup()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -810,12 +831,52 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun stopAudioPlayback() { try { mediaPlayer?.stop() } catch (_: Exception) {}; mediaPlayer?.release(); mediaPlayer = null; playingBlockId = -1L; editingNote?.let { rebuildEditorBlocks(it) } ?: run { if (currentTab == 0) renderNotesScreen() } }
 
-    private fun exportBackupZip(uri: Uri) {
-        try { saveNotes(); contentResolver.openOutputStream(uri)?.use { os -> ZipOutputStream(BufferedOutputStream(os)).use { zos ->
-            val json = getSharedPreferences("voicenote_db", Context.MODE_PRIVATE).getString("notes", "[]") ?: "[]"
-            zos.putNextEntry(ZipEntry("notes.json")); zos.write(json.toByteArray()); zos.closeEntry()
-            filesDir.listFiles()?.forEach { f -> if (f.isFile && (f.name.endsWith(".m4a") || f.name.endsWith(".jpg"))) { zos.putNextEntry(ZipEntry("media/${f.name}")); FileInputStream(f).use { it.copyTo(zos) }; zos.closeEntry() } }
-        } }; Toast.makeText(this, "Backup saved!", Toast.LENGTH_SHORT).show() } catch (e: Exception) { Toast.makeText(this, "Backup failed", Toast.LENGTH_SHORT).show() }
+    private fun exportBackupZip(uri: Uri, silent: Boolean = false) {
+        try {
+            saveNotes()
+            // "wt" truncates/overwrites the previous backup file cleanly
+            val os = contentResolver.openOutputStream(uri, "wt") ?: contentResolver.openOutputStream(uri)
+            os?.use { out ->
+                ZipOutputStream(BufferedOutputStream(out)).use { zos ->
+                    val json = getSharedPreferences("voicenote_db", Context.MODE_PRIVATE).getString("notes", "[]") ?: "[]"
+                    zos.putNextEntry(ZipEntry("notes.json")); zos.write(json.toByteArray()); zos.closeEntry()
+                    filesDir.listFiles()?.forEach { f ->
+                        if (f.isFile && (f.name.endsWith(".m4a") || f.name.endsWith(".jpg"))) {
+                            zos.putNextEntry(ZipEntry("media/${f.name}"))
+                            FileInputStream(f).use { it.copyTo(zos) }
+                            zos.closeEntry()
+                        }
+                    }
+                }
+            }
+            if (!silent) Toast.makeText(this, "Backup saved!", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            if (!silent) Toast.makeText(this, "Backup failed", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun currentWeekKey(): String {
+        val cal = Calendar.getInstance()
+        return "${cal.get(Calendar.YEAR)}-W${cal.get(Calendar.WEEK_OF_YEAR)}"
+    }
+
+    private fun markAutoBackupDone() {
+        lastAutoBackupWeek = currentWeekKey()
+        saveSettings()
+    }
+
+    private fun checkAndRunSundayAutoBackup() {
+        if (!autoBackupEnabled) return
+        val uriStr = autoBackupUriStr ?: return
+        val cal = Calendar.getInstance()
+        val isSunday = cal.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY
+        val weekKey = currentWeekKey()
+        if (isSunday && lastAutoBackupWeek != weekKey) {
+            try {
+                exportBackupZip(Uri.parse(uriStr), silent = true)
+                markAutoBackupDone()
+            } catch (_: Exception) {}
+        }
     }
 
     private fun importBackupZip(uri: Uri) {
@@ -928,6 +989,20 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         bCard.addView(TextView(this).apply { text = "Backup & Restore"; textSize = 17f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#E5C07B")); setPadding(0, 0, 0, dp(10)) })
         bCard.addView(Button(this).apply { text = "Backup All Notes (ZIP)"; setTextColor(Color.parseColor("#0E1015")); background = GradientDrawable().apply { setColor(Color.parseColor("#7CE0C3")); cornerRadius = dp(10).toFloat() }; setOnClickListener { backupCreateLauncher.launch("VoiceNotePro_Backup_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())}.zip") } })
         bCard.addView(Button(this).apply { text = "Restore Backup ZIP"; setTextColor(Color.WHITE); background = GradientDrawable().apply { setColor(Color.parseColor("#61AFEF")); cornerRadius = dp(10).toFloat() }; layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(8), 0, 0) }; setOnClickListener { backupRestoreLauncher.launch(arrayOf("application/zip")) } })
+        bCard.addView(Switch(this).apply {
+            text = "Auto Backup Every Sunday (Overwrite)"
+            setTextColor(Color.parseColor("#F2F4F8"))
+            isChecked = autoBackupEnabled
+            setPadding(0, dp(12), 0, dp(6))
+            setOnCheckedChangeListener { _, c -> autoBackupEnabled = c; saveSettings() }
+        })
+        bCard.addView(Button(this).apply {
+            text = if (autoBackupUriStr == null) "Set Sunday Auto-Backup File" else "Change Auto-Backup File (Active)"
+            setTextColor(Color.parseColor("#0E1015"))
+            background = GradientDrawable().apply { setColor(Color.parseColor("#E5C07B")); cornerRadius = dp(10).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(4), 0, 0) }
+            setOnClickListener { autoBackupPickLauncher.launch("VoiceNotePro_AutoBackup.zip") }
+        })
         root.addView(bCard); scroll.addView(root); contentContainer.addView(scroll)
     }
 
@@ -954,6 +1029,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .putString("qColor0", quickColors[0])
             .putString("qColor1", quickColors[1])
             .putString("qColor2", quickColors[2])
+            .putString("autoBackupUri", autoBackupUriStr)
+            .putString("lastAutoBackupWeek", lastAutoBackupWeek)
+            .putBoolean("autoBackupEnabled", autoBackupEnabled)
             .apply()
     }
 
@@ -967,6 +1045,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         quickColors[0] = sp.getString("qColor0", "#E06C75") ?: "#E06C75"
         quickColors[1] = sp.getString("qColor1", "#7CE0C3") ?: "#7CE0C3"
         quickColors[2] = sp.getString("qColor2", "#E5C07B") ?: "#E5C07B"
+        autoBackupUriStr = sp.getString("autoBackupUri", null)
+        lastAutoBackupWeek = sp.getString("lastAutoBackupWeek", "") ?: ""
+        autoBackupEnabled = sp.getBoolean("autoBackupEnabled", true)
     }
 
     private fun saveNotes() {
