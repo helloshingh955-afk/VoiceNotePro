@@ -2,10 +2,11 @@ package com.abhishek.voicenote
 
 data class NoteBlock(
     val id: Long = System.nanoTime(),
-    val type: String, // "text", "audio", "image"
-    var text: String = "",
+    val type: String, // "text", "audio", "image", "divider"
+    var text: String = "", // HTML supported for rich text (bold/color/highlight/underline)
     var filePath: String = "",
-    var durationSec: Int = 0
+    var durationSec: Int = 0,
+    var indent: Int = 0 // 0..6 for Notion-style indent
 )
 
 data class NoteItem(
